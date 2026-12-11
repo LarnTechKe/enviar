@@ -73,6 +73,20 @@ func (h *EmailHandler) PerformJob(ctx context.Context, body string) error {
 }
 ```
 
+#### Jobs without a body
+
+A job does not need a payload. Schedules and one-off jobs created in the web UI
+often have none, and they still run:
+
+| The job's arguments | `body` the handler receives |
+|---|---|
+| none, or an empty `body` | `{}` |
+| a `body` that is an object, array or number | that value as JSON |
+| other arguments but no `body` | the arguments as a JSON object |
+
+A handler that needs no input can ignore `body`. One that decodes it gets an
+empty object rather than an error.
+
 ### Enqueue a Job
 
 ```go

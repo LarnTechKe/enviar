@@ -15,15 +15,15 @@ type testJob struct {
 	opts []JobOption
 }
 
-func (j testJob) Name() string       { return j.name }
+func (j testJob) Name() string         { return j.name }
 func (j testJob) Options() []JobOption { return j.opts }
 
 type testHandler struct {
-	job     Job
-	called  bool
-	lastCtx context.Context
+	job      Job
+	called   bool
+	lastCtx  context.Context
 	lastBody string
-	err     error
+	err      error
 }
 
 func (h *testHandler) Job() Job { return h.job }
@@ -65,76 +65,52 @@ func TestWrapJobHandler_CallsPerformJob(t *testing.T) {
 	}
 }
 
-func TestWrapJobHandler_NilBody(t *testing.T) {
-	handler := &testHandler{
-		job: testJob{name: "test_job"},
+// A job without a usable body string still runs. Schedules and one-off jobs
+// created in the web UI often carry no payload at all.
+func TestWrapJobHandler_BodyResolution(t *testing.T) {
+	cases := []struct {
+		name string
+		args map[string]interface{}
+		want string
+	}{
+		{"nil args", nil, EmptyBody},
+		{"no arguments", map[string]interface{}{}, EmptyBody},
+		{"nil body", map[string]interface{}{BodyKey: nil}, EmptyBody},
+		{"empty body", map[string]interface{}{BodyKey: ""}, EmptyBody},
+		{"object body", map[string]interface{}{BodyKey: map[string]interface{}{"days": 30}}, `{"days":30}`},
+		{"number body", map[string]interface{}{BodyKey: 12345}, `12345`},
+		{"arguments without a body", map[string]interface{}{"days": 30, "dry_run": true}, `{"days":30,"dry_run":true}`},
+		{"string body wins over other arguments", map[string]interface{}{BodyKey: `{"a":1}`, "x": 1}, `{"a":1}`},
 	}
 
-	wp := &workerPool{}
-	wrapped := wp.wrapJobHandler(handler)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := &testHandler{job: testJob{name: "test_job"}}
+			wrapped := (&workerPool{}).wrapJobHandler(handler)
 
-	job := &work.Job{
-		Name: "test_job",
-		ID:   "abc-456",
-		Args: map[string]interface{}{},
-	}
-
-	err := wrapped(job)
-	if err != nil {
-		t.Fatalf("wrapped() returned error: %v", err)
-	}
-	if handler.called {
-		t.Error("handler should NOT have been called for nil body")
-	}
-}
-
-func TestWrapJobHandler_EmptyBody(t *testing.T) {
-	handler := &testHandler{
-		job: testJob{name: "test_job"},
-	}
-
-	wp := &workerPool{}
-	wrapped := wp.wrapJobHandler(handler)
-
-	job := &work.Job{
-		Name: "test_job",
-		ID:   "abc-789",
-		Args: map[string]interface{}{
-			BodyKey: "",
-		},
-	}
-
-	err := wrapped(job)
-	if err != nil {
-		t.Fatalf("wrapped() returned error: %v", err)
-	}
-	if handler.called {
-		t.Error("handler should NOT have been called for empty body")
+			if err := wrapped(&work.Job{Name: "test_job", ID: "abc", Args: tc.args}); err != nil {
+				t.Fatalf("wrapped() returned error: %v", err)
+			}
+			if !handler.called {
+				t.Fatal("handler.PerformJob was not called")
+			}
+			if handler.lastBody != tc.want {
+				t.Errorf("body = %q, want %q", handler.lastBody, tc.want)
+			}
+		})
 	}
 }
 
-func TestWrapJobHandler_NonStringBody(t *testing.T) {
-	handler := &testHandler{
-		job: testJob{name: "test_job"},
-	}
+func TestWrapJobHandler_UnencodableBodyFails(t *testing.T) {
+	handler := &testHandler{job: testJob{name: "test_job"}}
+	wrapped := (&workerPool{}).wrapJobHandler(handler)
 
-	wp := &workerPool{}
-	wrapped := wp.wrapJobHandler(handler)
-
-	job := &work.Job{
-		Name: "test_job",
-		ID:   "abc-000",
-		Args: map[string]interface{}{
-			BodyKey: 12345, // not a string
-		},
-	}
-
-	err := wrapped(job)
-	if err != nil {
-		t.Fatalf("wrapped() returned error: %v", err)
+	err := wrapped(&work.Job{Name: "test_job", ID: "abc", Args: map[string]interface{}{BodyKey: make(chan int)}})
+	if err == nil {
+		t.Fatal("expected an error for a body that cannot be encoded")
 	}
 	if handler.called {
-		t.Error("handler should NOT have been called for non-string body")
+		t.Error("handler should not run when the body cannot be encoded")
 	}
 }
 

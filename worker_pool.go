@@ -2,6 +2,7 @@ package enviar
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -96,7 +97,53 @@ func (wp *workerPool) Stop() {
 	wp.pool.Stop()
 }
 
-// wrapJobHandler extracts the body from job args and delegates to PerformJob.
+// EmptyBody is what a handler receives when a job carries no payload.
+const EmptyBody = "{}"
+
+// jobBody returns the JSON payload a handler should receive for a job's args.
+//
+// Jobs enqueued through this package carry it as a JSON string under BodyKey.
+// Jobs created elsewhere (a schedule or a one-off job from the web UI, another
+// client) may not, and are still run rather than dropped:
+//
+//   - no arguments, or an empty body: the handler receives EmptyBody
+//   - a body that is not a string: it is encoded as JSON
+//   - arguments without a body: the arguments themselves are encoded as JSON
+func jobBody(args map[string]interface{}) (string, error) {
+	raw, hasBody := args[BodyKey]
+	if !hasBody || raw == nil {
+		rest := make(map[string]interface{}, len(args))
+		for k, v := range args {
+			if k != BodyKey {
+				rest[k] = v
+			}
+		}
+		if len(rest) == 0 {
+			return EmptyBody, nil
+		}
+		data, err := json.Marshal(rest)
+		if err != nil {
+			return "", fmt.Errorf("encode job arguments: %w", err)
+		}
+		return string(data), nil
+	}
+
+	if body, ok := raw.(string); ok {
+		if len(body) == 0 {
+			return EmptyBody, nil
+		}
+		return body, nil
+	}
+
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return "", fmt.Errorf("encode job body: %w", err)
+	}
+	return string(data), nil
+}
+
+// wrapJobHandler resolves the job's body and delegates to PerformJob. A job
+// without a body still runs; see jobBody.
 func (wp *workerPool) wrapJobHandler(handler JobHandler) func(job *work.Job) error {
 	return func(job *work.Job) error {
 		start := time.Now()
@@ -106,24 +153,13 @@ func (wp *workerPool) wrapJobHandler(handler JobHandler) func(job *work.Job) err
 			jobCtx = context.Background()
 		}
 
-		rawBody := job.Args[BodyKey]
-		if rawBody == nil {
-			log.Printf("[%s] id=%s — no body, skipping", job.Name, job.ID)
-			return nil
+		body, err := jobBody(job.Args)
+		if err != nil {
+			log.Printf("[%s] id=%s FAILED: %v", job.Name, job.ID, err)
+			return err
 		}
 
-		body, ok := rawBody.(string)
-		if !ok {
-			log.Printf("[%s] id=%s — body is not a string, skipping", job.Name, job.ID)
-			return nil
-		}
-
-		if len(body) == 0 {
-			log.Printf("[%s] id=%s — empty body, skipping", job.Name, job.ID)
-			return nil
-		}
-
-		err := handler.PerformJob(jobCtx, body)
+		err = handler.PerformJob(jobCtx, body)
 		dur := time.Since(start)
 
 		if err != nil {
