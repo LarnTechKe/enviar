@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -38,18 +39,24 @@ func LoadEnv() Config {
 
 // Timeouts applied to every Redis connection the pool opens. Without them a
 // Redis that accepts connections but stops answering blocks callers forever.
+//
 // The work library issues no blocking commands (no BLPOP and the like), so a
-// read timeout only ever cuts off a command that got no reply.
+// read timeout only ever cuts off a command that got no reply. It is kept
+// well above any realistic script time all the same: if the reply to a
+// worker's fetch script is cut off after Redis has run it, the job is left in
+// the in-progress list with its concurrency lock held until the pool's
+// process restarts. Thirty seconds bounds a dead connection without risking
+// that on a Redis that is merely slow.
 var (
 	redisConnectTimeout = 5 * time.Second
-	redisReadTimeout    = 10 * time.Second
+	redisReadTimeout    = 30 * time.Second
 	redisWriteTimeout   = 10 * time.Second
 )
 
 // NewPool creates a *redis.Pool from the configuration.
 // It supports both plain "host:port" and full "redis://" URLs.
 //
-// Connections are opened with connect, read and write timeouts. Dial errors
+// Connections are opened with connect (5s), read (30s) and write (10s) timeouts. Dial errors
 // name the Redis host and port only, never the URL, which may carry a password.
 func (c Config) NewPool() *redis.Pool {
 	isURL := strings.HasPrefix(c.RedisURL, "redis://") ||
@@ -107,7 +114,10 @@ func (c Config) NewPool() *redis.Pool {
 // the parser's own error quotes its input, password included.
 func redisTarget(raw string, isURL bool) (target string, secrets []string, err error) {
 	if !isURL {
-		if _, _, splitErr := net.SplitHostPort(raw); splitErr != nil {
+		// An address with an "@" is a URL that lost its scheme, and what is in
+		// front of the "@" is a credential: net.SplitHostPort accepts
+		// "password@host:6379" and would return it as the host.
+		if _, _, splitErr := net.SplitHostPort(raw); splitErr != nil || strings.Contains(raw, "@") {
 			return "", nil, errors.New("redis dial: the Redis address is not a valid host:port (value withheld)")
 		}
 		return raw, nil, nil
@@ -116,6 +126,11 @@ func redisTarget(raw string, isURL bool) (target string, secrets []string, err e
 	u, parseErr := url.Parse(raw)
 	if parseErr != nil || u.Host == "" {
 		return "", nil, errors.New("redis dial: the Redis URL could not be parsed (value withheld)")
+	}
+	// The path is the database number. The client's own error for anything
+	// else repeats the path, which may be a misplaced password.
+	if !redisURLPath.MatchString(u.Path) {
+		return "", nil, fmt.Errorf("redis dial %s: the database in the Redis URL is not a number (value withheld)", u.Host)
 	}
 
 	secrets = []string{raw}
@@ -129,6 +144,9 @@ func redisTarget(raw string, isURL bool) (target string, secrets []string, err e
 	}
 	return u.Host, secrets, nil
 }
+
+// redisURLPath matches the paths a Redis URL may have: none, or a database number.
+var redisURLPath = regexp.MustCompile(`^/?[0-9]{0,5}$`)
 
 // dialError reports a failed connection by host and port.
 type dialError struct {

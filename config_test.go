@@ -234,6 +234,9 @@ func TestNewPool_UnparseableURLIsNotEchoed(t *testing.T) {
 		"redis://:" + password + "\x7f@127.0.0.1:1",      // control character
 		"user:" + password + "@127.0.0.1:1",              // credentials without a scheme
 		password,                                         // not an address at all
+		password + "@127.0.0.1:1",                        // a bare password in front of the host
+		"redis://127.0.0.1:1/" + password,                // a password where the database belongs
+		"redis://127.0.0.1:1/0/" + password,              // a path that is more than a database
 	} {
 		err := dialErr(t, redisURL)
 		for e := err; e != nil; e = errors.Unwrap(e) {
@@ -309,5 +312,50 @@ func TestNewPool_ReadTimeout(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("PING against a silent server did not time out")
+	}
+}
+
+// The read timeout must stay well above the time a script can take: cutting
+// off the reply to the fetch script strands the job it returned.
+func TestRedisTimeouts(t *testing.T) {
+	if redisConnectTimeout != 5*time.Second {
+		t.Errorf("connect timeout = %s, want 5s", redisConnectTimeout)
+	}
+	if redisReadTimeout != 30*time.Second {
+		t.Errorf("read timeout = %s, want 30s", redisReadTimeout)
+	}
+	if redisWriteTimeout != 10*time.Second {
+		t.Errorf("write timeout = %s, want 10s", redisWriteTimeout)
+	}
+}
+
+func TestRedisTarget_WithheldValues(t *testing.T) {
+	const password = "S3cretPassw0rd"
+	tests := []struct {
+		raw   string
+		isURL bool
+	}{
+		{password + "@redis.internal:6379", false},
+		{"user:" + password + "@redis.internal:6379", false},
+		{"redis://redis.internal:6379/" + password, true},
+		{"redis://redis.internal:6379/1/" + password, true},
+		{"redis://redis.internal:6379/99999999999999999999", true}, // an all-digit secret, too long for a database
+	}
+	for _, tt := range tests {
+		target, secrets, err := redisTarget(tt.raw, tt.isURL)
+		if err == nil {
+			t.Errorf("redisTarget(%q) = %q, %q; want an error", tt.raw, target, secrets)
+			continue
+		}
+		if strings.Contains(err.Error(), password) {
+			t.Errorf("redisTarget error contains the password: %v", err)
+		}
+	}
+
+	// Database paths keep working.
+	for _, raw := range []string{"redis://h:6379", "redis://h:6379/", "redis://h:6379/0", "redis://:pw@h:6379/15"} {
+		if _, _, err := redisTarget(raw, true); err != nil {
+			t.Errorf("redisTarget(%q): %v", raw, err)
+		}
 	}
 }
