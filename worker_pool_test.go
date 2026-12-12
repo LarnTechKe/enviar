@@ -3,6 +3,7 @@ package enviar
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/LarnTechKe/work"
@@ -227,5 +228,26 @@ func TestJobHandler_OptionsApplied(t *testing.T) {
 	}
 	if opts.Priority != 10 {
 		t.Errorf("Priority = %d, want 10", opts.Priority)
+	}
+}
+
+func TestPanicRecovery_ReturnsError(t *testing.T) {
+	job := &work.Job{ID: "j1", Name: "boom"}
+
+	err := panicRecovery(job, func() error { panic("kaboom") })
+	if err == nil {
+		t.Fatal("a panicking job returned no error, so it would be recorded as a success")
+	}
+	if !strings.Contains(err.Error(), "kaboom") || !strings.Contains(err.Error(), "boom") {
+		t.Errorf("error = %q, want it to name the job and the panic value", err)
+	}
+
+	// Without a panic the handler's result passes through unchanged.
+	if err := panicRecovery(job, func() error { return nil }); err != nil {
+		t.Errorf("unexpected error: %v", err)
+	}
+	want := errors.New("handler failed")
+	if err := panicRecovery(job, func() error { return want }); err != want {
+		t.Errorf("error = %v, want %v", err, want)
 	}
 }
