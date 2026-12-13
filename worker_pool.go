@@ -179,12 +179,16 @@ func logMiddleware(job *work.Job, next work.NextMiddlewareFunc) error {
 	return next()
 }
 
-func panicRecovery(job *work.Job, next work.NextMiddlewareFunc) error {
+// panicRecovery turns a panic in a handler into an error, so the job is
+// retried and eventually dead-lettered like any other failed job instead of
+// being recorded as a success.
+func panicRecovery(job *work.Job, next work.NextMiddlewareFunc) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[PANIC] job_id=%s job_name=%s: %v\n%s",
 				job.ID, job.Name, r, debug.Stack())
 			fmt.Fprintf(os.Stderr, "[PANIC] recovered: %v\n", r)
+			err = fmt.Errorf("panic in job %s: %v", job.Name, r)
 		}
 	}()
 	return next()
